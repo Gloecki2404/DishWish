@@ -6,6 +6,13 @@ versions; every database upgrade makes a backup copy first.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+### Added
+- Link import reads schema.org microdata (`itemprop`) when a page has no JSON-LD, for example ichkoche.at.
+  Bold headings inside the steps become sections. On ichkoche.at the teaser, the original photo and the
+  ingredient groups (with notes such as "rot") come from the page's shopping-list data.
+
 ## [0.4.1] - 2026-10-29
 
 ### Fixed

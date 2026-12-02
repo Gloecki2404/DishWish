@@ -153,7 +153,7 @@ The service `dishwish.import_starter_recipes` (optional `language`: `de` or `en`
 
 ## Link import
 
-The import reads the schema.org recipe data (JSON-LD) of a page: name, description, servings, times, ingredients, steps, categories and the photo. Categories named by the page are offered as new categories in the editor (you can switch them off); categories that already exist are selected automatically. Pages without schema.org data are supported for a few known layouts (for example gusto.at), and amounts that only appear in the page's ingredient list are picked up too. Imported recipes remember their source and are marked as not shareable. Pages without such data, or with bot protection, cannot be imported. For security reasons, addresses in your local network are rejected.
+The import reads the schema.org recipe data (JSON-LD or microdata, for example ichkoche.at) of a page: name, description, servings, times, ingredients, steps, categories and the photo. Categories named by the page are offered as new categories in the editor (you can switch them off); categories that already exist are selected automatically. Pages without schema.org data are supported for a few known layouts (for example gusto.at), and amounts that only appear in the page's ingredient list are picked up too. Imported recipes remember their source and are marked as not shareable. Pages without such data, or with bot protection, cannot be imported. For security reasons, addresses in your local network are rejected.
 
 ## Recipe from a photo
 

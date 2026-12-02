@@ -1,4 +1,4 @@
-"""Recipe import from a link: fetch the page, read schema.org JSON-LD, build a draft."""
+"""Recipe import from a link: fetch the page, read schema.org JSON-LD/microdata, build a draft."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import socket
+from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
@@ -133,6 +134,171 @@ def extract_recipe_node(html: str) -> dict[str, Any] | None:
         if (found := _find_recipe(data)) is not None:
             return found
     return None
+
+
+_VOID = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+     "wbr"}
+)  # fmt: skip
+_URL_ATTR = {
+    "a": "href", "area": "href", "link": "href", "audio": "src", "video": "src", "source": "src",
+    "embed": "src", "iframe": "src", "track": "src", "object": "data",
+}  # fmt: skip
+_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_BREAK = frozenset({"br", "p", "li", "div", "tr", *_HEADINGS})
+_BOLD = frozenset({"b", "strong", *_HEADINGS})
+
+
+@dataclass(slots=True)
+class _Frame:
+    """An open element; `text` collects the content of a text-valued itemprop."""
+
+    tag: str
+    item: dict[str, Any] | None  # item opened by this element (itemscope)
+    owner: dict[str, Any] | None = None  # item that receives the text value
+    props: list[str] = field(default_factory=list)
+    text: list[str] | None = None
+    plain: bool = False  # some of the text is not bold
+
+
+def _add(item: dict[str, Any], name: str, value: Any) -> None:
+    """Add a property value JSON-LD style: one value plain, several as a list."""
+    if name not in item:
+        item[name] = value
+    elif isinstance(item[name], list):
+        item[name].append(value)
+    else:
+        item[name] = [item[name], value]
+
+
+def _attr_value(tag: str, attrs: dict[str, str]) -> str | None:
+    """Value of an itemprop element given by an attribute; None = its text content."""
+    if "content" in attrs:
+        return attrs["content"]
+    if tag == "img":
+        srcs = (attrs.get("src"), attrs.get("data-src"))  # lazy loading puts a data: URI in src
+        return next((s for s in srcs if s and not s.startswith("data:")), "")
+    if tag in _URL_ATTR:
+        return attrs.get(_URL_ATTR[tag], "")
+    if tag == "time" and "datetime" in attrs:
+        return attrs["datetime"]
+    return "" if tag in _VOID else None
+
+
+class _MicrodataParser(HTMLParser):
+    """Collect schema.org microdata (itemscope/itemprop) as JSON-LD-like dicts."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[dict[str, Any]] = []
+        self._stack: list[_Frame] = []
+
+    def _owner(self) -> dict[str, Any] | None:
+        return next((f.item for f in reversed(self._stack) if f.item is not None), None)
+
+    def _text(self, data: str, plain: bool = False) -> None:
+        for frame in self._stack:
+            if frame.text is not None:
+                frame.text.append(data)
+                frame.plain = frame.plain or plain
+
+    def _pop(self) -> None:
+        frame = self._stack.pop()
+        if frame.text is not None and frame.owner is not None:
+            value = "".join(frame.text)
+            for name in frame.props:
+                _add(frame.owner, name, value)
+            if value.strip() and not frame.plain:  # marks possible section headings
+                frame.owner.setdefault("_bold", []).extend(frame.props)
+        if frame.tag in _BREAK:
+            self._text("\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._stack and tag in ("li", "p") and self._stack[-1].tag == tag:
+            self._pop()  # <li>/<p> left open by the page
+        if tag in _BREAK:
+            self._text("\n")
+        attr = {k: v or "" for k, v in attrs}
+        props = attr.get("itemprop", "").split()
+        owner = self._owner()
+        item = None
+        if "itemscope" in attr:
+            types = [t.rstrip("/").rsplit("/", 1)[-1] for t in attr.get("itemtype", "").split()]
+            item = {"@type": types[0] if len(types) == 1 else types} if types else {}
+            self.items.append(item)
+            for name in props if owner is not None else ():
+                _add(owner, name, item)
+            props = []
+        elif props and owner is not None and (value := _attr_value(tag, attr)) is not None:
+            for name in props:
+                _add(owner, name, value)
+            props = []
+        if tag not in _VOID:
+            collect = bool(props) and owner is not None
+            self._stack.append(_Frame(tag, item, owner, props, [] if collect else None))
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index].tag == tag:
+                while len(self._stack) > index:
+                    self._pop()
+                return
+
+    def handle_data(self, data: str) -> None:
+        if self._stack and self._stack[-1].tag not in ("script", "style"):
+            self._text(data, bool(data.strip()) and not any(f.tag in _BOLD for f in self._stack))
+
+    def close(self) -> None:
+        super().close()
+        while self._stack:
+            self._pop()
+
+
+def _microdata_steps(value: Any) -> list[Any]:
+    """Steps whose whole text is bold and short ("Biskuit") start a new section."""
+    steps = value if isinstance(value, list) else [value]
+
+    def heading(step: Any) -> bool:
+        text = step.get("text") if isinstance(step, dict) else None
+        return isinstance(text, str) and "text" in step.get("_bold", ()) and len(text) <= 60
+
+    if all(heading(step) for step in steps):
+        return steps  # a page that sets every step in bold
+    result: list[Any] = []
+    section: dict[str, Any] | None = None
+    for step in steps:
+        if heading(step):
+            section = {"@type": "HowToSection", "name": step["text"], "itemListElement": []}
+            result.append(section)
+        elif section is not None:
+            section["itemListElement"].append(step)
+        else:
+            result.append(step)
+    return result
+
+
+def extract_microdata_node(html: str) -> dict[str, Any] | None:
+    """First schema.org Recipe in the page's microdata, as a JSON-LD-like node."""
+    parser = _MicrodataParser()
+    parser.feed(html)
+    parser.close()
+    recipe = next((item for item in parser.items if _is_recipe(item)), None)
+    if recipe is None:
+        return None
+    node = dict(recipe)
+    for key in ("name", "description", "recipeYield", "prepTime", "cookTime", "totalTime"):
+        if isinstance(node.get(key), list):
+            node[key] = node[key][0]
+    steps = node.get("recipeInstructions", [])
+    steps_text = " ".join(
+        clean_text(s.get("text") if isinstance(s, dict) else s)
+        for s in (steps if isinstance(steps, list) else [steps])
+    )
+    description = clean_text(node.get("description"))
+    if description and steps_text.casefold().startswith(description.casefold()):
+        node["description"] = ""  # only repeats the start of the steps
+    node["recipeInstructions"] = _microdata_steps(steps)
+    return node
 
 
 _MACRO = re.compile(r"\{\{(.*?)\}\}", re.S)
@@ -455,13 +621,68 @@ def _enrich_with_page_quantities(node: dict[str, Any], html: str) -> None:
         node["_ingredient_groups"] = [g for g in groups if g[1]]
 
 
+_HAPPYCART = re.compile(r'<script id="happycart-data"[^>]*>(.*?)</script>', re.S)
+
+
+def _enrich_with_happycart(node: dict[str, Any], html: str) -> None:
+    """Shopping-cart widget data (ichkoche.at): teaser, original photo, ingredient groups."""
+    match = _HAPPYCART.search(html)
+    if not match:
+        return
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    if clean_text(data.get("description")):  # the microdata one may only repeat the first step
+        node["description"] = data["description"]
+    node["name"] = node.get("name") or data.get("name")
+    node["recipeYield"] = node.get("recipeYield") or data.get("servings")
+    if isinstance(data.get("image"), str):
+        images = node.get("image") or []
+        node["image"] = [data["image"], *(images if isinstance(images, list) else [images])]
+
+    items = [
+        (clean_text(group.get("name")), item)
+        for group in data.get("ingredient_groups") or []
+        if isinstance(group, dict)
+        for item in group.get("ingredients") or []
+        if isinstance(item, dict)
+    ]
+    existing = node.get("recipeIngredient")
+    existing = existing if isinstance(existing, list) else [existing] if existing else []
+    # only trust the widget list if it is the same list as the microdata one
+    if not items or len(items) != len(existing):
+        return
+    if not all(
+        clean_text(item.get("name")).casefold() in clean_text(line).casefold()
+        for (_, item), line in zip(items, existing, strict=True)
+    ):
+        return
+    groups: list[tuple[str, list[str]]] = []
+    for group, item in items:
+        parts = (str(item.get(key) or "") for key in ("amount", "unit", "prefix", "name"))
+        line = " ".join(" ".join(parts).split())
+        if suffix := str(item.get("suffix") or "").strip():
+            line += f", {suffix}"
+        if not groups or groups[-1][0] != group:
+            groups.append((group, []))
+        groups[-1][1].append(line)
+    node["_ingredient_groups"] = groups
+
+
 def extract_node(html: str) -> dict[str, Any] | None:
-    """JSON-LD recipe, else a known site layout; enriched with amounts from the page if missing."""
+    """JSON-LD recipe, else microdata, else a known site layout; enriched from page data."""
     node = extract_recipe_node(html)
-    if node is None:
-        return _next_data_node(html)
-    _enrich_with_page_quantities(node, html)
-    return node
+    if node is not None:
+        _enrich_with_page_quantities(node, html)
+        return node
+    node = extract_microdata_node(html)
+    if node is not None:
+        _enrich_with_happycart(node, html)
+        return node
+    return _next_data_node(html)
 
 
 # --- fetching (network) --------------------------------------------------------
